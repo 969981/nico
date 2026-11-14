@@ -78,7 +78,18 @@ jobs:
           sdkmanager_path="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
           test -n "$sdkmanager_path"
           yes | "$sdkmanager_path" --licenses >/dev/null || true
-          "$sdkmanager_path" "platforms;android-37"
+          "$sdkmanager_path" "platforms;android-37.0"
+      - name: Normalize Android 37.0 minor API declaration in CI checkout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('app/build.gradle.kts')
+          original = path.read_text()
+          expected = 'compileSdk = 37'
+          if expected not in original:
+              raise SystemExit('Review upstream compileSdk syntax before changing CI')
+          path.write_text(original.replace(expected, 'compileSdk { version = release(37) { minorApiLevel = 0 } }', 1))
+          PY
       - name: Build Android APK
         run: |
           chmod +x ./gradlew

@@ -102,7 +102,8 @@ Corollaries that are easy to get wrong:
 - The live-view loop paces itself to ≥100 ms per frame so property reads/writes can acquire the
   mutex between frames instead of starving.
 - After an aborted transfer, `PtpTransport.drainIn()` flushes whatever the camera is still sending,
-  otherwise the next command reads the previous transaction's leftovers.
+  otherwise the next command reads the previous transaction's leftovers. Every data-in operation
+  reads the full declared length, not just one 64 KB bulk read.
 
 ### Connection state machine
 
@@ -129,8 +130,10 @@ To add a camera property, touch these in order:
 4. `fetchAllEnumValues()` + `setDeviceProp()` — only if it is writable.
 5. `CameraViewModel` — a `format*` function and the mapping into `CameraUiState`.
 
-Mode, shutter speed, EV compensation and ISO are **read-only on Z bodies**; their `EditableProperty`
-entries deliberately carry no `displayValues` so the UI renders them as display-only tiles.
+Mode, EV compensation, aperture, ISO (0x500F) and shutter (0xD100) are all fetched via
+`GetDevicePropDesc`. A property is editable only if the body reports it as settable (GetSet=1) with
+an enumeration; otherwise it renders as a display-only tile. Aperture is gated to M/A and shutter to
+M/S. Dial-bound properties (shutter, mode) are only settable in PC-control mode — see below.
 
 ### Domain knowledge worth knowing before editing
 
@@ -138,11 +141,19 @@ entries deliberately carry no `displayValues` so the UI renders them as display-
 - Nikon Z bodies ignore the `0xFFFFFFFF` parent wildcard in `GetObjectHandles` and return the whole
   object list regardless of the parent given, so `listImages()` walks the tree manually and
   de-duplicates handles (duplicate keys would crash `LazyVerticalGrid`).
-- `ChangeAfArea` (0x9205) takes camera-space pixel coordinates whose x-range is derived at runtime
-  from the max of `LiveViewZoomArea` (0xD1BD) × 4 — APS-C and full-frame bodies differ.
+- `ChangeAfArea` (0x9205) takes sensor-pixel coordinates (Z5 II: 6048×4032, Z fc: 5568×3712). The range is read
+  from each live-view frame header (big-endian UINT16 at offsets 12/14), not guessed per body.
 - `MfDrive` (0x9204) is silently ignored when the *camera* is in MF (focus mode 3 or 4); only the
   lens ring moves focus then. The UI disables the focus wheel via `cameraFocusModeMf`.
-- Live-view frames arrive as an opaque header followed by a JPEG; `extractJpeg` scans for SOI/EOI.
+- Live-view frames arrive as a big-endian header followed by a JPEG; `parseLiveViewFrame` scans for
+  SOI/EOI and reads the header layout documented there.
+- StartLiveView's response is not proof live view started: right after a shot the Z fc answers
+  DeviceBusy and drops the request. `startLiveViewVerified()` retries until `LiveViewStatus`
+  (0xD1A2) reads 1.
+- Z fc and Z5 II report shutter speed (0xD100) and exposure mode (0x500E) as settable only in
+  PC-control mode, and then accept them regardless of dial position. The repository therefore sends
+  Nikon `ChangeCameraMode(1)` (0x90C2) right after the session opens, before reading descriptors,
+  and reverts it only on disconnect. `setDeviceProp()` reads the value back after each write.
 - Response codes 0xA200 (bulb busy) and 0xA201 (silent shutter, ready) are Nikon-specific; the
   latter must be treated as OK. Behaviour here follows libgphoto2's `nikon_wait_busy()`.
 - There is no focus-distance or focus-map data available over PTP. `FocusPeaking` therefore computes
@@ -155,6 +166,13 @@ entries deliberately carry no `displayValues` so the UI renders them as display-
 - Browser thumbnails go through a custom Coil 3 `Fetcher` (`PtpThumbFetcher`) keyed by PTP object
   handle; raw JPEG bytes are cached byte-bounded in `CameraRepository.thumbCache` so a Coil eviction
   does not cost another USB round-trip.
+- The browser lists the card once per connection. After that it follows `ObjectAdded` /
+  `ObjectRemoved` (0x4002/0x4003) from the GetEvent poll via `CameraRepository.objectEvents`,
+  so a capture never triggers a full re-listing. The card is read-only by design: no deletion.
+- Videos (by file extension, see `PtpObjectInfo.isVideo`) are shown with a badge only: no
+  preview, not selectable for saving.
+- Camera error responses raise `PtpResponseException`; only other `PtpException`s (transport
+  failures) may trigger `recoverSession()`.
 - Downloads land in `MediaStore` `Pictures/nico` (API 29+) or the legacy public Pictures dir below.
 - Theming: `NicoTheme` composes mode (light/dark/system) × colour source (bundled scheme / Material
   You dynamic / custom seed) × optional true-black, all persisted in `SettingsDataStore`.

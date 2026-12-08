@@ -44,6 +44,7 @@ data class CameraUiState(
     val connectionState: ConnectionState = ConnectionState.IDLE,
     val cameraName: String = "",
     val batteryLevel: Int = 0,
+    val batterySegments: Int = 3,   // bars in the battery icon, matching the body's own display
     val exposureModeDisplay: String = "--",
     val fNumberDisplay: String = "--",
     val shutterDisplay: String = "--",
@@ -138,6 +139,7 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
             connectionState = state,
             cameraName = name,
             batteryLevel = props.batteryLevel,
+            batterySegments = batterySegmentsFor(name),
             exposureModeDisplay = formatExposureMode(props.exposureProgramMode),
             fNumberDisplay = formatFNumber(props.fNumber),
             shutterDisplay = formatNikonShutter(props.nikonExposureTime),
@@ -156,15 +158,22 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
             mfFarLimit = mfBits.farLimit,
             cameraFocusModeMf = props.focusModeNikon == PtpConstants.NIKON_FOCUS_MODE_MF ||
                     props.focusModeNikon == PtpConstants.NIKON_FOCUS_MODE_MF_FIXED,
-            modeEdit     = EditableProperty(PtpConstants.PROP_EXPOSURE_PROGRAM_MODE),  // read-only on Z series
-            isoEdit      = EditableProperty(PtpConstants.PROP_NIKON_ISO_EX),
+            // Editable when the body reports 0x500E settable (GetSet=1), i.e. in PC-control mode.
+            modeEdit     = buildEditable(PtpConstants.PROP_EXPOSURE_PROGRAM_MODE,  props.exposureProgramMode.toLong(),  propEnums) { formatExposureMode(it.toInt()) },
+            // libgphoto2 sets ISO through the standard ExposureIndex (0x500F), not the Nikon
+            // 0xD0B4 mirror.
+            isoEdit      = buildEditable(PtpConstants.PROP_EXPOSURE_INDEX,         props.isoValue,                      propEnums) { formatIso(it) },
             focusEdit    = buildEditable(PtpConstants.PROP_NIKON_FOCUS_MODE,       props.focusModeNikon.toLong(),       propEnums) { formatFocusModeNikon(it) },
             wbEdit       = buildEditable(PtpConstants.PROP_WHITE_BALANCE,          props.whiteBalance.toLong(),         propEnums) { formatWhiteBalance(it.toInt()) },
             apertureEdit = if (props.exposureProgramMode == 1 || props.exposureProgramMode == 3)
                 buildEditable(PtpConstants.PROP_F_NUMBER, props.fNumber.toLong(), propEnums) { formatFNumber(it.toInt()) }
             else EditableProperty(PtpConstants.PROP_F_NUMBER),
-            shutterEdit  = EditableProperty(PtpConstants.PROP_NIKON_EXPOSURE_TIME),
-            evCompEdit   = EditableProperty(PtpConstants.PROP_EXPOSURE_BIAS),
+            // Shutter is only the user's to choose in M and S; libgphoto2 writes 0xD100
+            // ("shutterspeed2", _put_Nikon_ShutterSpeed) as a plain UINT32 (num<<16)|den.
+            shutterEdit  = if (props.exposureProgramMode == 1 || props.exposureProgramMode == 4)
+                buildEditable(PtpConstants.PROP_NIKON_EXPOSURE_TIME, props.nikonExposureTime, propEnums) { formatNikonShutter(it) }
+            else EditableProperty(PtpConstants.PROP_NIKON_EXPOSURE_TIME),
+            evCompEdit   = buildEditable(PtpConstants.PROP_EXPOSURE_BIAS,          props.exposureBias.toLong(),         propEnums) { formatExposureBias(it.toInt()) },
             meteringEdit = buildEditable(PtpConstants.PROP_EXPOSURE_METERING_MODE, props.meteringMode.toLong(),         propEnums) { formatMetering(it.toInt()) },
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CameraUiState())
@@ -226,14 +235,9 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
     fun onAfAreaSelected(normX: Float, normY: Float) {
         if (uiState.value.connectionState != ConnectionState.READY) return
         if (!uiState.value.liveViewActive) return
-        // x-range = LiveViewZoomArea max × 2 (body-specific; see PROP_NIKON_LIVE_VIEW_ZOOM_AREA).
-        // y-range = x-range × (LiveView JPEG height / width) to match sensor aspect ratio.
-        val xMax = repository.afAreaXMax.value.takeIf { it > 0 } ?: return
-        val bm = liveViewBitmap.value
-        val yMax = if (bm != null && bm.width > 0)
-            (xMax.toLong() * bm.height / bm.width).toInt()
-        else
-            xMax * 2 / 3   // fallback: assume 3:2 sensor
+        // ChangeAfArea takes sensor-pixel coordinates; the range comes from the frame header.
+        val (xMax, yMax) = repository.afCoordSize.value
+        if (xMax <= 0 || yMax <= 0) return
         val camX = (normX * xMax).roundToInt()
         val camY = (normY * yMax).roundToInt()
         val prev = afJob
@@ -326,6 +330,16 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
         }
     }
 
+    // The level itself is a 1–100 % value on every body (0x5001); only the icon differs.
+    // Bodies running on EN-EL15/15a/15b/15c show five bars, those with smaller batteries
+    // (EN-EL25 in Z fc / Z50 / Z30, EN-EL18 in Z9) three.
+    private fun batterySegmentsFor(cameraName: String): Int {
+        // PTP model strings are inconsistent ("Z fc", "Z5_2"), so compare letters and digits
+        // only: "NIKON Z5_2" → "Z52", "Z 6II" → "Z6II".
+        val model = cameraName.uppercase().removePrefix("NIKON").filter { it.isLetterOrDigit() }
+        return if (model in EN_EL15_BODIES) 5 else 3
+    }
+
     private fun formatIso(iso: Long): String =
         if (iso == 0L) "--" else "$iso"
 
@@ -335,6 +349,10 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
         3 -> "A"
         4 -> "S"
         0x8010 -> "AUTO"
+        // User settings banks; the Z5 II lists them in its 0x500E enum (names per libgphoto2).
+        0x8050 -> "U1"
+        0x8051 -> "U2"
+        0x8052 -> "U3"
         else -> "--"
     }
 
@@ -397,6 +415,18 @@ class CameraViewModel(private val repository: CameraRepository) : ViewModel() {
             propCode = propCode,
             displayValues = desc.values.map(formatter),
             currentIndex = idx,
+        )
+    }
+
+    private companion object {
+        // Normalised model names of EN-EL15-family bodies, with both the "_2" style the Z5 II
+        // reports and the "II" style used in marketing names. Zf matches exactly ("ZFC" ≠ "ZF").
+        val EN_EL15_BODIES = setOf(
+            "Z5", "Z52", "Z5II",
+            "Z6", "Z62", "Z6II", "Z63", "Z6III",
+            "Z7", "Z72", "Z7II",
+            "Z8",
+            "ZF",
         )
     }
 

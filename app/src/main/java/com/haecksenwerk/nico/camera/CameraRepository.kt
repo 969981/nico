@@ -5,6 +5,7 @@ import android.hardware.usb.UsbManager
 import com.haecksenwerk.nico.ptp.PtpConstants
 import com.haecksenwerk.nico.ptp.PtpException
 import com.haecksenwerk.nico.ptp.PtpObjectInfo
+import com.haecksenwerk.nico.ptp.PtpResponseException
 import com.haecksenwerk.nico.ptp.PtpSession
 import com.haecksenwerk.nico.ptp.PtpTransport
 import java.io.OutputStream
@@ -14,7 +15,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.StateFlow
@@ -32,16 +36,23 @@ enum class ConnectionState { IDLE, DETECTING, CONNECTING, USB_CONNECTED, READY, 
 /** Outcome of a manual-focus drive: the lens moved, hit the near/far end, or didn't move. */
 enum class MfDriveResult { MOVED, LIMIT_REACHED, NO_MOVE }
 
+/** A file appeared on or disappeared from the camera's card (new shot, deleted on the body). */
+sealed interface ObjectEvent {
+    val handle: Long
+    data class Added(override val handle: Long) : ObjectEvent
+    data class Removed(override val handle: Long) : ObjectEvent
+}
+
 /** PTP data type and enumerated allowed values for a device property. */
 data class PropDescResult(val dataType: Int, val values: List<Long>)
 
 data class CameraProperties(
     val batteryLevel: Int = 0,
-    val exposureProgramMode: Int = 0,  // 1=M 2=P 3=A 4=S 0x8010=AUTO (from 0x500E, read-only)
+    val exposureProgramMode: Int = 0,  // 1=M 2=P 3=A 4=S 0x8010=AUTO 0x8050–52=U1–U3 (0x500E)
     val fNumber: Int = 0,              // f × 100 (280 = f/2.8)
-    val nikonExposureTime: Long = 0,   // Nikon encoding (num<<16)|den from 0xD100 (display only)
+    val nikonExposureTime: Long = 0,   // Nikon encoding (num<<16)|den from 0xD100
     val isoValue: Long = 0,            // raw ISO number (read from 0x500F)
-    val exposureBias: Int = 0,         // EV × 1000 (INT16 from 0x5010, display only)
+    val exposureBias: Int = 0,         // EV × 1000 (INT16 from 0x5010)
     val whiteBalance: Int = 0,
     val meteringMode: Int = 0,         // 2=CW 3=Matrix 4=Spot 0x8010=HL-W
     val focusModeNikon: Int = 0,       // 0xD061 value: 0=AF-S, 1=AF-C, 4=MF (writable)
@@ -52,6 +63,20 @@ data class CameraProperties(
  * dispatcher; heavy USB I/O is dispatched internally via [ptpMutex].
  */
 class CameraRepository(private val usbManager: UsbManager) {
+
+    private companion object {
+        const val START_LIVEVIEW_ATTEMPTS = 4
+        val SETTABLE_PROPS = intArrayOf(
+            PtpConstants.PROP_EXPOSURE_PROGRAM_MODE,
+            PtpConstants.PROP_EXPOSURE_BIAS,
+            PtpConstants.PROP_F_NUMBER,
+            PtpConstants.PROP_EXPOSURE_INDEX,
+            PtpConstants.PROP_NIKON_EXPOSURE_TIME,
+            PtpConstants.PROP_WHITE_BALANCE,
+            PtpConstants.PROP_EXPOSURE_METERING_MODE,
+            PtpConstants.PROP_NIKON_FOCUS_MODE,
+        )
+    }
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -71,6 +96,9 @@ class CameraRepository(private val usbManager: UsbManager) {
     private val _propEnums = MutableStateFlow<Map<Int, PropDescResult>>(emptyMap())
     val propEnums: StateFlow<Map<Int, PropDescResult>> = _propEnums.asStateFlow()
 
+    private val _objectEvents = MutableSharedFlow<ObjectEvent>(extraBufferCapacity = 32)
+    val objectEvents: SharedFlow<ObjectEvent> = _objectEvents.asSharedFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
@@ -80,10 +108,10 @@ class CameraRepository(private val usbManager: UsbManager) {
     private val _liveViewFrame = MutableStateFlow<ByteArray?>(null)
     val liveViewFrame: StateFlow<ByteArray?> = _liveViewFrame.asStateFlow()
 
-    // ChangeAfArea x-coordinate range = LiveViewZoomArea max × 2.
-    // Populated at connect time; 0 until the property has been read.
-    private val _afAreaXMax = MutableStateFlow(0)
-    val afAreaXMax: StateFlow<Int> = _afAreaXMax.asStateFlow()
+    // ChangeAfArea coordinate system (width, height), taken from the live-view frame header.
+    // (0, 0) until the first frame arrives; AF-area taps need live view anyway.
+    private val _afCoordSize = MutableStateFlow(0 to 0)
+    val afCoordSize: StateFlow<Pair<Int, Int>> = _afCoordSize.asStateFlow()
 
     private var transport: PtpTransport? = null
     private var session: PtpSession? = null
@@ -91,10 +119,15 @@ class CameraRepository(private val usbManager: UsbManager) {
     private var pollJob: Job? = null
     private var liveViewJob: Job? = null
     @Volatile private var liveViewShouldRun = false
+    // True while startLiveView() is retrying; a toggle in that window would send EndLiveView and
+    // then be overtaken by the still-running start.
+    @Volatile private var liveViewStarting = false
 
     // Controls whether live view is started automatically when the camera becomes ready.
     // Updated by MainActivity from the settings flow.
     @Volatile var liveViewOnConnect: Boolean = false
+    // ChangeCameraMode(1) succeeded on the current session; cleared when the session goes away.
+    @Volatile private var pcControlMode: Boolean = false
 
     // Raw JPEG bytes for each thumbnail keyed by object handle.
     // Avoids repeated USB round-trips for the same thumbnail (e.g. when Coil
@@ -155,6 +188,7 @@ class CameraRepository(private val usbManager: UsbManager) {
                 }
 
                 session = s
+                pcControlMode = false
                 delay(400.milliseconds)
 
                 val (make, model) = ptpMutex.withLock { s.getDeviceMakeModel() }
@@ -164,10 +198,15 @@ class CameraRepository(private val usbManager: UsbManager) {
                 _cameraName.value = if (model.startsWith(makeWord, ignoreCase = true) || makeWord.isEmpty())
                     model else "$makeWord $model"
                 _state.value = ConnectionState.READY
-                if (liveViewOnConnect) startLiveView()
+                // Before the descriptors are read: in camera-control mode the Z fc reports shutter
+                // speed (0xD100) and exposure mode (0x500E) as read-only and follows its dials.
+                // In PC-control mode both become settable regardless of dial position
+                // (measured, Z fc fw 1.81 and Z5 II fw 1.20).
+                enterPcControlMode(s)
                 refreshProperties()
                 fetchAllEnumValues()
                 startPolling()
+                if (liveViewOnConnect) startLiveView()
                 return
             } catch (_: Exception) {
                 session = null
@@ -185,6 +224,7 @@ class CameraRepository(private val usbManager: UsbManager) {
         _liveViewActive.value = false
         _liveViewFrame.value = null
         stopPolling()
+        session?.let { leavePcControlMode(it) }
         ptpMutex.withLock {
             try { session?.closeSession() } catch (_: Exception) {}
         }
@@ -193,7 +233,7 @@ class CameraRepository(private val usbManager: UsbManager) {
         _cameraName.value = ""
         _properties.value = CameraProperties()
         _propEnums.value = emptyMap()
-        _afAreaXMax.value = 0
+        _afCoordSize.value = 0 to 0
         _error.value = null
         thumbCache.evictAll()
     }
@@ -316,29 +356,88 @@ class CameraRepository(private val usbManager: UsbManager) {
     // ── Live view ─────────────────────────────────────────────────────────────
 
     suspend fun toggleLiveView() {
+        if (liveViewStarting) return
         if (_liveViewActive.value) stopLiveView() else startLiveView()
     }
 
     private suspend fun startLiveView() {
         val s = session ?: return
+        if (liveViewStarting) return
+        liveViewStarting = true
         _liveViewActive.value = true  // Update UI immediately so toggle shows ON + spinner
         try {
-            ptpMutex.withLock { s.startLiveView() }
-        } catch (e: Exception) {
-            _liveViewActive.value = false
-            _error.value = "Live view: ${e.message}"
-            return
+            startLiveViewVerified(s)?.let { problem ->
+                try { ptpMutex.withLock { s.endLiveView() } } catch (_: Exception) {}
+                _liveViewActive.value = false
+                _error.value = problem
+                return
+            }
+            liveViewShouldRun = true
+            liveViewJob?.cancel()
+            liveViewJob = repoScope.launch { liveViewLoop() }
+        } finally {
+            liveViewStarting = false
         }
-        // Poll until camera is ready (up to 2 s)
-        var attempts = 0
-        while (attempts < 20) {
-            delay(100.milliseconds)
-            if (try { ptpMutex.withLock { s.deviceReady() } } catch (_: Exception) { false }) break
-            attempts++
+    }
+
+    /**
+     * ChangeCameraMode(1), sent once per session. Errors are tolerated: bodies without the opcode
+     * answer OperationNotSupported, and libgphoto2 ignores ChangeCameraModeFailed (0xA003).
+     */
+    private suspend fun enterPcControlMode(s: PtpSession) {
+        if (pcControlMode) return
+        val code = try { ptpMutex.withLock { s.changeCameraMode(1) } } catch (_: Exception) { return }
+        if (code == PtpConstants.RC_OK) pcControlMode = true
+    }
+
+    /** Hands control back to the body (libgphoto2 camera_unprepare_capture()). */
+    private suspend fun leavePcControlMode(s: PtpSession) {
+        if (!pcControlMode) return
+        pcControlMode = false
+        try { ptpMutex.withLock { s.changeCameraMode(0) } } catch (_: Exception) {}
+    }
+
+    /**
+     * Sends StartLiveView until LiveViewStatus (0xD1A2) actually reads 1; returns null on success,
+     * otherwise a user-facing reason.
+     *
+     * StartLiveView's answer alone is not trustworthy: right after a shot the Z fc answers
+     * DeviceBusy (0x2019) and then simply drops the request. LiveViewStatus stays 0 and every
+     * GetLiveViewImage returns NotLiveView (measured on a Z fc, fw 1.81), although libgphoto2
+     * treats that Busy as accepted. Re-sending StartLiveView while live view is already on is
+     * harmless on both Z fc and Z5 II.
+     */
+    private suspend fun startLiveViewVerified(s: PtpSession): String? {
+        var lastCode = 0
+        repeat(START_LIVEVIEW_ATTEMPTS) {
+            lastCode = try {
+                ptpMutex.withLock { s.startLiveView() }
+            } catch (e: Exception) {
+                return "Live view: ${e.message}"
+            }
+            waitUntilReady(s, 2.seconds)
+            val status = try {
+                ptpMutex.withLock { s.decodeUint8(s.getDevicePropValue(PtpConstants.PROP_NIKON_LIVE_VIEW_STATUS)) }
+            } catch (_: Exception) {
+                // Body without LiveViewStatus: fall back to trusting the response code.
+                if (lastCode == PtpConstants.RC_OK) 1 else 0
+            }
+            if (status == 1) return null
+            if (lastCode != PtpConstants.RC_OK && lastCode != PtpConstants.RC_DEVICE_BUSY)
+                return "Live view: StartLiveView → 0x${lastCode.toString(16)}"
+            delay(300.milliseconds)
         }
-        liveViewShouldRun = true
-        liveViewJob?.cancel()
-        liveViewJob = repoScope.launch { liveViewLoop() }
+        return "Live view: camera is busy, try again"
+    }
+
+    /** nikon_wait_busy() equivalent: polls DeviceReady while it answers Busy, up to [timeout]. */
+    private suspend fun waitUntilReady(s: PtpSession, timeout: kotlin.time.Duration) {
+        val deadline = System.currentTimeMillis() + timeout.inWholeMilliseconds
+        while (System.currentTimeMillis() < deadline) {
+            val code = try { ptpMutex.withLock { s.deviceReadyCode() } } catch (_: Exception) { return }
+            if (code != PtpConstants.RC_DEVICE_BUSY && code != PtpConstants.RC_NIKON_BULB_RELEASE_BUSY) return
+            delay(20.milliseconds)
+        }
     }
 
     suspend fun stopLiveView() {
@@ -350,7 +449,10 @@ class CameraRepository(private val usbManager: UsbManager) {
         liveViewJob?.cancel()
         liveViewJob = null
         val s = session
-        if (s != null) try { ptpMutex.withLock { s.endLiveView() } } catch (_: Exception) {}
+        if (s != null) {
+            // PC-control mode is kept: leaving it would make the shutter read-only again.
+            try { ptpMutex.withLock { s.endLiveView() } } catch (_: Exception) {}
+        }
         _liveViewActive.value = false
         _liveViewFrame.value = null
     }
@@ -360,17 +462,21 @@ class CameraRepository(private val usbManager: UsbManager) {
         while (liveViewShouldRun) {
             if (_state.value == ConnectionState.CAPTURING) { delay(100.milliseconds); continue }
             val t0 = System.currentTimeMillis()
-            val jpeg = try {
+            val frame = try {
                 ptpMutex.withLock { s.getLiveViewImage() }
             } catch (e: Exception) {
                 val msg = e.message ?: ""
                 when {
-                    "NotLiveView" in msg -> { _liveViewActive.value = false; return }
+                    "NotLiveView" in msg -> { _liveViewActive.value = false; _liveViewFrame.value = null; return }
                     "DeviceBusy" in msg -> { delay(10.milliseconds); continue }
                     else -> { delay(50.milliseconds); continue }
                 }
             }
-            if (jpeg != null) _liveViewFrame.value = jpeg
+            if (frame != null) {
+                _liveViewFrame.value = frame.jpeg
+                if (frame.coordWidth > 0 && frame.coordHeight > 0)
+                    _afCoordSize.value = frame.coordWidth to frame.coordHeight
+            }
             // Yield for at least 100 ms so GetDevicePropDesc / SetDevicePropValue
             // can acquire the mutex between frames without starvation.
             val elapsed = System.currentTimeMillis() - t0
@@ -380,28 +486,14 @@ class CameraRepository(private val usbManager: UsbManager) {
 
     private suspend fun fetchAllEnumValues() {
         val s = session ?: return
-        val settable = intArrayOf(
-            PtpConstants.PROP_F_NUMBER,
-            PtpConstants.PROP_WHITE_BALANCE,
-            PtpConstants.PROP_EXPOSURE_METERING_MODE,
-            PtpConstants.PROP_NIKON_FOCUS_MODE,
-        )
         val result = mutableMapOf<Int, PropDescResult>()
-        for (propCode in settable) {
+        for (propCode in SETTABLE_PROPS) {
             val (dataType, values) = try {
                 ptpMutex.withLock { s.getDevicePropDescEnum(propCode) }
             } catch (_: Exception) { 0 to emptyList() }
             if (values.isNotEmpty()) result[propCode] = PropDescResult(dataType, values)
         }
         _propEnums.value = result
-
-        // Derive ChangeAfArea coordinate range from LiveViewZoomArea max value.
-        // ZoomArea max = half the x-coordinate range (furthest center a zoom window can sit).
-        val (_, zoomAreaValues) = try {
-            ptpMutex.withLock { s.getDevicePropDescEnum(PtpConstants.PROP_NIKON_LIVE_VIEW_ZOOM_AREA) }
-        } catch (_: Exception) { 0 to emptyList() }
-        val zoomAreaMax = zoomAreaValues.maxOrNull()?.toInt() ?: 0
-        if (zoomAreaMax > 0) _afAreaXMax.value = zoomAreaMax * 4
     }
 
     suspend fun setDeviceProp(propCode: Int, value: Long) {
@@ -414,14 +506,9 @@ class CameraRepository(private val usbManager: UsbManager) {
             _error.value = e.message
             return
         }
+        // Show what the camera actually applied rather than what was requested.
+        refreshSingleProperty(propCode)
         _error.value = null
-        _properties.value = when (propCode) {
-            PtpConstants.PROP_F_NUMBER               -> _properties.value.copy(fNumber = value.toInt())
-            PtpConstants.PROP_WHITE_BALANCE          -> _properties.value.copy(whiteBalance = value.toInt())
-            PtpConstants.PROP_EXPOSURE_METERING_MODE -> _properties.value.copy(meteringMode = value.toInt())
-            PtpConstants.PROP_NIKON_FOCUS_MODE       -> _properties.value.copy(focusModeNikon = value.toInt())
-            else -> _properties.value
-        }
     }
 
     suspend fun refreshProperties() {
@@ -483,8 +570,17 @@ class CameraRepository(private val usbManager: UsbManager) {
             }
 
             for ((code, param) in events) {
-                if (code == PtpConstants.EVENT_DEVICE_PROP_CHANGED) {
-                    refreshSingleProperty(param)
+                val handle = param.toLong() and 0xFFFFFFFFL
+                when (code) {
+                    PtpConstants.EVENT_DEVICE_PROP_CHANGED -> refreshSingleProperty(param)
+                    PtpConstants.EVENT_OBJECT_ADDED -> {
+                        thumbCache.remove(handle)   // handles can be reused after a deletion
+                        _objectEvents.tryEmit(ObjectEvent.Added(handle))
+                    }
+                    PtpConstants.EVENT_OBJECT_REMOVED -> {
+                        thumbCache.remove(handle)
+                        _objectEvents.tryEmit(ObjectEvent.Removed(handle))
+                    }
                 }
             }
         }
@@ -537,8 +633,19 @@ class CameraRepository(private val usbManager: UsbManager) {
         return try {
             ptpMutex.withLock { s.listImages() }
         } catch (e: Exception) {
-            if (e is PtpException) recoverSession()
+            if (e.isTransportFailure()) recoverSession()
             throw e
+        }
+    }
+
+    /** Null if the object is gone again or the camera cannot describe it. */
+    suspend fun getObjectInfo(handle: Long): PtpObjectInfo? {
+        val s = session ?: return null
+        return try {
+            ptpMutex.withLock { s.getObjectInfo(handle) }
+        } catch (e: Exception) {
+            if (e.isTransportFailure()) recoverSession()
+            null
         }
     }
 
@@ -551,7 +658,7 @@ class CameraRepository(private val usbManager: UsbManager) {
             thumbCache.put(handle, bytes)
             bytes
         } catch (e: Exception) {
-            if (e is PtpException) recoverSession()
+            if (e.isTransportFailure()) recoverSession()
             null
         }
     }
@@ -561,7 +668,7 @@ class CameraRepository(private val usbManager: UsbManager) {
         return try {
             ptpMutex.withLock { s.getPartialObject(handle, offset, maxBytes) }
         } catch (e: Exception) {
-            if (e is PtpException) recoverSession()
+            if (e.isTransportFailure()) recoverSession()
             null
         }
     }
@@ -573,6 +680,9 @@ class CameraRepository(private val usbManager: UsbManager) {
     private fun recoverSession() {
         if (_state.value != ConnectionState.READY) return
         _state.value = ConnectionState.USB_CONNECTED  // prevents concurrent recovery
+        liveViewShouldRun = false
+        _liveViewActive.value = false
+        _liveViewFrame.value = null
         repoScope.launch {
             stopPolling()
             session = null
@@ -590,6 +700,10 @@ class CameraRepository(private val usbManager: UsbManager) {
     }
 
     // ── Internal ──────────────────────────────────────────────────────────────
+
+    // Only a broken exchange (no/short/garbled reply) desyncs the endpoint; an error response
+    // from the camera leaves the session perfectly usable.
+    private fun Exception.isTransportFailure() = this is PtpException && this !is PtpResponseException
 
     private suspend fun <T> tryGet(default: T, block: suspend () -> T): T =
         try { block() } catch (_: Exception) { default }

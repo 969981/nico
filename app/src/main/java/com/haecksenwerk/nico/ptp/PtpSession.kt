@@ -24,7 +24,19 @@ data class PtpDataResponse(
     override fun hashCode() = 31 * payload.contentHashCode() + response.hashCode()
 }
 
-class PtpException(message: String) : Exception(message)
+open class PtpException(message: String) : Exception(message)
+
+/**
+ * The camera answered, but with a non-OK response code (e.g. no thumbnail for this object).
+ * The transport is still in sync, so this must not trigger a session recovery.
+ */
+class PtpResponseException(val code: Int, message: String) : PtpException(message)
+
+/**
+ * One live-view frame: the JPEG plus the size of the coordinate system that ChangeAfArea (0x9205)
+ * uses, read from the frame header. [coordWidth]/[coordHeight] are 0 when the header is missing.
+ */
+class LiveViewFrame(val jpeg: ByteArray, val coordWidth: Int, val coordHeight: Int)
 
 // ── Session ───────────────────────────────────────────────────────────────────
 
@@ -219,45 +231,34 @@ class PtpSession(private val transport: PtpTransport) {
         return written
     }
 
-    /** Pattern B: command → data container → response. */
+    /**
+     * Pattern B: command → data container → response.
+     * Reads the full declared data length: a single bulkIn caps at MAX_BULK_BUFFER, and the tail
+     * of a longer payload would otherwise be misread as the response.
+     */
     suspend fun sendCommandReadData(
         opCode: Int,
         params: List<Long> = emptyList(),
-    ): PtpDataResponse {
-        val txId = nextTxId()
-        val n = transport.bulkOut(buildCommand(opCode, txId, params))
-        if (n < 0) throw PtpException("bulkOut failed (op=0x${opCode.toString(16)})")
-
-        val first = transport.bulkIn() ?: throw PtpException("No data (op=0x${opCode.toString(16)})")
-
-        return if (containerType(first) == PtpConstants.CONTAINER_TYPE_DATA) {
-            val payload = first.copyOfRange(
-                PtpConstants.CONTAINER_HEADER_SIZE.coerceAtMost(first.size),
-                first.size,
-            )
-            val respRaw = transport.bulkIn()
-                ?: throw PtpException("No response after data (op=0x${opCode.toString(16)})")
-            PtpDataResponse(payload, parseResponse(respRaw))
-        } else {
-            // Camera skipped data phase (error path)
-            PtpDataResponse(ByteArray(0), parseResponse(first))
-        }
-    }
+    ): PtpDataResponse = sendCommandReadAllData(opCode, params)
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     fun requireOk(resp: PtpResponse, opName: String) {
         if (resp.code != PtpConstants.RC_OK)
-            throw PtpException("$opName → 0x${resp.code.toString(16)}")
+            throw PtpResponseException(resp.code, "$opName → 0x${resp.code.toString(16)}")
     }
 
     // ── Standard operations ───────────────────────────────────────────────────
 
     suspend fun openSession(sessionId: Int = 1): PtpResponse {
+        // PTP spec / libgphoto2 ptp_opensession(): OpenSession carries TransactionID 0 and the
+        // counter restarts after it.
+        txCounter = 0
         val resp = sendCommand(PtpConstants.OP_OPEN_SESSION, listOf(sessionId.toLong()))
         // Camera keeps a session open after cable pull; close the stale one and retry.
         if (resp.code == PtpConstants.RC_SESSION_ALREADY_OPEN) {
             try { sendCommand(PtpConstants.OP_CLOSE_SESSION) } catch (_: Exception) {}
+            txCounter = 0
             return sendCommand(PtpConstants.OP_OPEN_SESSION, listOf(sessionId.toLong()))
         }
         return resp
@@ -343,6 +344,7 @@ class PtpSession(private val transport: PtpTransport) {
      * GetDevicePropDesc (0x1014): returns the property's PTP data type and its enumerated
      * allowed values, sign-extended to Long (negative for signed INT types).
      * Returns (dataType=0, emptyList) on any error or for non-enumeration properties.
+     * A read-only property (GetSet = 0) also yields an empty list.
      *
      * Wire format (DevicePropDesc, all little-endian):
      *   UINT16  DevicePropCode
@@ -366,7 +368,7 @@ class PtpSession(private val transport: PtpTransport) {
 
             buf.short                                       // DevicePropCode
             val dataType = buf.short.toInt() and 0xFFFF
-            buf.get()                                       // GetSet
+            val getSet = buf.get().toInt() and 0xFF         // 0 = read-only, 1 = settable
             val valueSize = when (dataType) {
                 0x0001, 0x0002 -> 1   // INT8, UINT8
                 0x0003, 0x0004 -> 2   // INT16, UINT16
@@ -378,6 +380,8 @@ class PtpSession(private val transport: PtpTransport) {
             repeat(valueSize * 2) { buf.get() }             // skip DefaultValue + CurrentValue
             val formFlag = buf.get().toInt() and 0xFF
             if (formFlag != 0x02) return dataType to emptyList()
+            // Read-only on this body: no picker values, so the UI renders a display-only tile.
+            if (getSet == 0) return dataType to emptyList()
             if (buf.remaining() < 2) return dataType to emptyList()
             val count = buf.short.toInt() and 0xFFFF
 
@@ -449,9 +453,12 @@ class PtpSession(private val transport: PtpTransport) {
 
     // ── Live view ─────────────────────────────────────────────────────────────
 
-    suspend fun startLiveView() {
-        requireOk(sendCommand(PtpConstants.OP_NIKON_START_LIVEVIEW), "StartLiveView")
-    }
+    /** Returns the raw response code; the caller confirms the switch via LiveViewStatus. */
+    suspend fun startLiveView(): Int = sendCommand(PtpConstants.OP_NIKON_START_LIVEVIEW).code
+
+    /** Nikon ChangeCameraMode (0x90C2). Returns the raw response code. */
+    suspend fun changeCameraMode(mode: Int): Int =
+        sendCommand(PtpConstants.OP_NIKON_CHANGE_CAMERA_MODE, listOf(mode.toLong())).code
 
     suspend fun endLiveView() {
         // Ignore errors — camera may already have stopped live view
@@ -475,24 +482,39 @@ class PtpSession(private val transport: PtpTransport) {
      * Throws PtpException("DeviceBusy") when the camera needs a brief retry.
      * Returns null for any other non-OK response.
      */
-    suspend fun getLiveViewImage(): ByteArray? {
+    suspend fun getLiveViewImage(): LiveViewFrame? {
         val dr = sendCommandReadData(PtpConstants.OP_NIKON_GET_LIVEVIEW_IMG)
         return when (dr.response.code) {
-            PtpConstants.RC_OK -> extractJpeg(dr.payload)
+            PtpConstants.RC_OK -> parseLiveViewFrame(dr.payload)
             PtpConstants.RC_NIKON_NOT_LIVEVIEW -> throw PtpException("NotLiveView")
             PtpConstants.RC_DEVICE_BUSY -> throw PtpException("DeviceBusy")
             else -> null
         }
     }
 
-    private fun extractJpeg(data: ByteArray): ByteArray? {
+    /**
+     * The frame is a header followed by a JPEG (SOI…EOI). Header fields are big-endian, unlike the
+     * rest of PTP. Measured identically on Z5 II and Z fc (384-byte header):
+     *   0 UINT32 header length − 8 · 4 UINT32 JPEG size · 8/10 JPEG width/height
+     *   12/14 coordinate-system width/height (sensor pixels: Z5 II 6048×4032, Z fc 5568×3712)
+     *   16/18 display-area size · 20/22 display-area center
+     *   24/26 AF-frame size · 28/30 AF-frame center (follows ChangeAfArea, snapped to AF points)
+     */
+    private fun parseLiveViewFrame(data: ByteArray): LiveViewFrame? {
         val soi = (0 until data.size - 1).firstOrNull { i ->
             data[i] == 0xFF.toByte() && data[i + 1] == 0xD8.toByte()
         } ?: return null
         val eoi = (soi until data.size - 1).lastOrNull { i ->
             data[i] == 0xFF.toByte() && data[i + 1] == 0xD9.toByte()
         }
-        return data.copyOfRange(soi, if (eoi != null) eoi + 2 else data.size)
+        val jpeg = data.copyOfRange(soi, if (eoi != null) eoi + 2 else data.size)
+        if (soi < 16) return LiveViewFrame(jpeg, 0, 0)
+        val header = ByteBuffer.wrap(data, 0, soi).order(ByteOrder.BIG_ENDIAN)
+        return LiveViewFrame(
+            jpeg,
+            coordWidth = header.getShort(12).toInt() and 0xFFFF,
+            coordHeight = header.getShort(14).toInt() and 0xFFFF,
+        )
     }
 
     /** Trigger Nikon autofocus (PTP_OC_NIKON_AfDrive). */
@@ -585,6 +607,13 @@ class PtpSession(private val transport: PtpTransport) {
                 out += info
             }
         }
+    }
+
+    /** GetObjectInfo for a single handle, e.g. one announced by an ObjectAdded event. */
+    suspend fun getObjectInfo(handle: Long): PtpObjectInfo {
+        val dr = sendCommandReadData(PtpConstants.OP_GET_OBJECT_INFO, listOf(handle))
+        requireOk(dr.response, "GetObjectInfo($handle)")
+        return parseObjectInfo(handle, dr.payload)
     }
 
     private fun parseObjectInfo(handle: Long, payload: ByteArray): PtpObjectInfo {
